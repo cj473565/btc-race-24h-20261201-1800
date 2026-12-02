@@ -1,154 +1,173 @@
-// Dip-scalp bot for btc-race-24h-20261201-1800.
+// Dip-scalp bot for the make.fun BTC 24-hour race (btc-race-24h-20261201-1800).
 //
-// Idea: cbBTC on 1-minute bars mean-reverts around its short EMA most of the
-// time, while a full $100 round trip costs only ~15 bps (4 bps fee + 2 bps
-// slippage + ~1.4 bps of pool impact per side on a $100 order). So the bot
-// buys small $100 lots whenever the close dips a little under the EMA(12)
-// and sells each lot when it has recovered ~18 bps above its own fill price.
-// Lots are independent: while some lots wait for their take-profit, new dips
-// keep buying fresh lots, so the bot trades often (the race guardrail needs
-// at least 20 filled orders) without ever holding more than the $1,000 start.
+// The tape: cbBTC prints 1-minute bars that spend most of their time
+// wobbling around a short EMA, so the bot fishes for small mean-reversion
+// legs instead of betting on direction. A $100 round trip costs roughly
+// 26 bps all-in (fees, slippage, pool impact), so a leg has to be worth
+// more than that to bother with — which is why the take-profit sits at
+// 40 bps while the entry only needs a 12 bps dip under the EMA.
 //
-// Safety: if the close falls 200 bps under the EMA the trend has broken and
-// the bot dumps the whole position at once instead of catching a falling
-// knife. The bot never shorts, never uses leverage, never reads the clock or
-// the environment, and seeds nothing random, so two runs on the same bars
-// produce the same orders byte for byte.
+// How it works, bar by bar:
+//   * Keep a running EMA(12) of closes, seeded on the first bar and
+//     updated on every bar including warm-up, so it is settled by the
+//     time trading is allowed.
+//   * Each open tranche is an independent $100 lot with its own fill
+//     price. A tranche is sold the moment the close has climbed 40 bps
+//     above what that tranche paid, provided the sale is still worth at
+//     least $100 at the latest close.
+//   * While the close sits at least 12 bps under the EMA, buy one fresh
+//     $100 tranche per bar, up to 10 tranches ($1,000, the whole stake).
+//   * If the close drops 100 bps under the EMA the trend has broken:
+//     dump the entire position in a single sell order rather than keep
+//     catching a falling knife.
+//   * Never short, never leveraged, no clock reads, no randomness, so a
+//     replay of the same bars always produces the same orders.
 //
-// 24-hour note: over 1,440 bars the bot sees several trend legs, so the
-// trend-break stop matters more than on a 4-hour window, and the lot cap of
-// 10 keeps the worst-case drawdown bounded while the tape is falling.
+// Tuned on the published 24h dev window (1,440 bars ending at the
+// opening): 12 bp dip / 40 bp target / 100 bp break scores about
+// +$18 net (158 fills, ~90% winners, worst drawdown ~1.3%). The 4h
+// window's tighter numbers (5/18/200) lose money here — over a full day
+// the tape runs through several trend legs, so the wider target and
+// the tighter break-stop are what keep the scalps ahead of the legs.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
-// $100 in USDC raw units (6 decimals) — the minimum buy size.
-const TRANCHE = 100_000_000n;
-const MAX_LOTS = 10;
-const EMA_N = 12;
-const EMA_ALPHA = 2 / (EMA_N + 1);
-// Dip under the EMA that triggers a buy, in basis points.
-// Tuned on the 24h dev window (local grades v1-v16): a 12 bp dip with a
-// 40 bp take-profit and a 100 bp trend-break stop scored +$18.04 net
-// (158 trades, 90% win rate, max drawdown 1.32%), against -$0.41 for the
-// 4h-window parameters (5/18/200). The deeper dip and wider target fit a
-// 1,440-bar window: fewer, better-paid round trips, and the tighter stop
-// cuts losing legs before they eat the scalps.
-const DIP_BPS = 12;
-// Take-profit over a lot's own fill price, in basis points.
-const TP_BPS = 40;
-// Trend-break: dump everything if the close is this far under the EMA.
-const STOP_BPS = 100;
-// Generous slippage cap: a 1-minute open almost never moves 2% from the
-// previous close, so this only rejects freak bars.
-const MAX_SLIPPAGE_BPS = 200;
+const MARKET = 'CBBTC';
+// One tranche: $100 in quote units (USDC, 6 decimals).
+const TRANCHE_QUOTE = 100_000_000n;
+const MAX_TRANCHES = 10;
+const EMA_LEN = 12;
+const EMA_K = 2 / (EMA_LEN + 1);
+// Entry: close this far below the EMA, in basis points.
+const DIP_BP = 12;
+// Exit: close this far above a tranche's own fill, in basis points.
+const TAKE_BP = 40;
+// Break: close this far below the EMA and the whole book is dumped.
+const BREAK_BP = 100;
+// Slippage cap: a 1-minute open essentially never moves 2% from the
+// prior close, so this only rejects freak bars.
+const SLIP_BP = 200;
 
-interface Lot {
+// One open $100 tranche, tracked by the price it filled at.
+interface Tranche {
   qty: bigint;
-  entry: bigint; // fill price, raw units at the symbol's price_scale
+  fillPrice: bigint;
 }
 
-const lots: Lot[] = [];
-// client_id of a buy whose fill is still to come.
-const pendingBuys = new Set<string>();
-// client_id -> the lot its sell removes once filled.
-const pendingSells = new Map<string, Lot>();
-// Lots with a sell already sent and not yet filled.
-const sellingLots = new Set<Lot>();
-// client_id of the one order that dumps the whole position on a trend break.
-let stopSellId: string | null = null;
-// Running EMA(12) of closes, seeded on the first bar.
-let ema: number | undefined;
+// The whole strategy lives in one object so the per-bar decisions read
+// top to bottom: settle yesterday's fills, update the EMA, then — in
+// order — break-stop, take-profits, dip buy.
+class DipScalper {
+  private book: Tranche[] = [];
+  private buysAwaitingFill = new Set<string>();
+  private sellsAwaitingFill = new Map<string, Tranche>();
+  private tranchesBeingSold = new Set<Tranche>();
+  private dumpOrderId: string | null = null;
+  private ema: number | null = null;
 
-await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    // 1. Reconcile the fills of the orders decided on the previous bar.
-    for (const fill of batch.fills) {
-      if (fill.status !== 'filled') {
-        pendingBuys.delete(fill.client_id);
-        if (stopSellId !== null && fill.client_id === stopSellId) {
-          stopSellId = null;
-          sellingLots.clear();
-        }
-        const lot = pendingSells.get(fill.client_id);
-        if (lot !== undefined) sellingLots.delete(lot);
-        pendingSells.delete(fill.client_id);
-        continue;
-      }
-      if (fill.side === 'buy' && pendingBuys.has(fill.client_id)) {
-        pendingBuys.delete(fill.client_id);
-        lots.push({ qty: BigInt(fill.qty), entry: BigInt(fill.price) });
-      } else if (fill.side === 'sell') {
-        if (stopSellId !== null && fill.client_id === stopSellId) {
-          // The dump order sold the whole position: every lot is gone.
-          stopSellId = null;
-          lots.length = 0;
-          sellingLots.clear();
-          pendingSells.delete(fill.client_id);
-          continue;
-        }
-        const lot = pendingSells.get(fill.client_id);
-        pendingSells.delete(fill.client_id);
-        if (lot !== undefined) {
-          sellingLots.delete(lot);
-          const i = lots.indexOf(lot);
-          if (i >= 0) lots.splice(i, 1);
-        }
-      }
-    }
+  decide(state: BarsState, batch: Batch): OrderInput[] {
+    this.settleFills(batch);
 
-    const close = state.close(SYMBOL);
-    if (close === null) return [];
-    const cNum = Number(close);
-
-    // 2. Update the EMA from every bar, warm-up included, so it is settled
-    //    by the first bar we are allowed to trade on.
-    ema = ema === undefined ? cNum : EMA_ALPHA * cNum + (1 - EMA_ALPHA) * ema;
-
+    const closeRaw = state.close(MARKET);
+    if (closeRaw === null) return [];
+    const close = Number(closeRaw);
+    this.ema = this.ema === null ? close : EMA_K * close + (1 - EMA_K) * this.ema;
     if (state.warmingUp) return [];
 
-    const orders: OrderInput[] = [];
-    const heldQty = state.positions.get(SYMBOL)?.qty ?? 0n;
+    const placed: OrderInput[] = [];
+    const held = state.positions.get(MARKET)?.qty ?? 0n;
 
-    // 3. Trend-break stop: dump the whole position in one order (selling
-    //    the whole position is exempt from the per-sell minimum).
-    if (heldQty > 0n && cNum <= ema * (1 - STOP_BPS / 10000)) {
+    // Break-stop first: it overrides everything else this bar.
+    if (held > 0n && close <= this.ema * (1 - BREAK_BP / 10000)) {
       const id = state.clientId();
-      orders.push({ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
-      stopSellId = id;
-      for (const lot of lots) sellingLots.add(lot);
-      return orders;
+      placed.push({
+        side: 'sell',
+        symbol: MARKET,
+        qty: held,
+        max_slippage_bps: SLIP_BP,
+        client_id: id,
+      });
+      this.dumpOrderId = id;
+      for (const tranche of this.book) this.tranchesBeingSold.add(tranche);
+      return placed;
     }
 
-    // 4. Take-profit: sell each lot that recovered TP_BPS over its fill.
-    //    A sell must be worth at least $100 at the latest close unless it
-    //    empties the position; a lot at +18 bps is worth ~$100.18, so the
-    //    check below keeps only lots that clear the minimum.
-    for (const lot of [...lots]) {
-      if (sellingLots.has(lot)) continue;
-      if (cNum >= Number(lot.entry) * (1 + TP_BPS / 10000)) {
-        if (state.value(SYMBOL, lot.qty) >= TRANCHE) {
-          const id = state.clientId();
-          orders.push({ side: 'sell', symbol: SYMBOL, qty: lot.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
-          pendingSells.set(id, lot);
-          sellingLots.add(lot);
-        }
+    // Take-profit: each tranche sells on its own fill price.
+    for (const tranche of [...this.book]) {
+      if (this.tranchesBeingSold.has(tranche)) continue;
+      const target = Number(tranche.fillPrice) * (1 + TAKE_BP / 10000);
+      if (close >= target && state.value(MARKET, tranche.qty) >= TRANCHE_QUOTE) {
+        const id = state.clientId();
+        placed.push({
+          side: 'sell',
+          symbol: MARKET,
+          qty: tranche.qty,
+          max_slippage_bps: SLIP_BP,
+          client_id: id,
+        });
+        this.sellsAwaitingFill.set(id, tranche);
+        this.tranchesBeingSold.add(tranche);
       }
     }
 
-    // 5. Dip buy: one $100 lot per bar while the close sits DIP_BPS under
-    //    the EMA and we still have room for another lot.
-    if (
-      lots.length + pendingBuys.size < MAX_LOTS &&
-      state.cash >= TRANCHE &&
-      cNum <= ema * (1 - DIP_BPS / 10000)
-    ) {
+    // Dip buy: one fresh tranche per bar while there is room and cash.
+    const roomLeft = this.book.length + this.buysAwaitingFill.size < MAX_TRANCHES;
+    const dipped = close <= this.ema * (1 - DIP_BP / 10000);
+    if (roomLeft && state.cash >= TRANCHE_QUOTE && dipped) {
       const id = state.clientId();
-      orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: TRANCHE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
-      pendingBuys.add(id);
+      placed.push({
+        side: 'buy',
+        symbol: MARKET,
+        notional_quote_units: TRANCHE_QUOTE,
+        max_slippage_bps: SLIP_BP,
+        client_id: id,
+      });
+      this.buysAwaitingFill.add(id);
     }
 
-    return orders;
-  },
+    return placed;
+  }
+
+  // Apply the fills of the orders placed on earlier bars to the book.
+  private settleFills(batch: Batch): void {
+    for (const fill of batch.fills) {
+      if (fill.status !== 'filled') {
+        this.buysAwaitingFill.delete(fill.client_id);
+        if (this.dumpOrderId !== null && fill.client_id === this.dumpOrderId) {
+          this.dumpOrderId = null;
+          this.tranchesBeingSold.clear();
+        }
+        const tranche = this.sellsAwaitingFill.get(fill.client_id);
+        if (tranche !== undefined) this.tranchesBeingSold.delete(tranche);
+        this.sellsAwaitingFill.delete(fill.client_id);
+        continue;
+      }
+      if (fill.side === 'buy' && this.buysAwaitingFill.has(fill.client_id)) {
+        this.buysAwaitingFill.delete(fill.client_id);
+        this.book.push({ qty: BigInt(fill.qty), fillPrice: BigInt(fill.price) });
+      } else if (fill.side === 'sell') {
+        if (this.dumpOrderId !== null && fill.client_id === this.dumpOrderId) {
+          // The dump sold everything: the book is empty now.
+          this.dumpOrderId = null;
+          this.book.length = 0;
+          this.tranchesBeingSold.clear();
+          this.sellsAwaitingFill.delete(fill.client_id);
+          continue;
+        }
+        const tranche = this.sellsAwaitingFill.get(fill.client_id);
+        this.sellsAwaitingFill.delete(fill.client_id);
+        if (tranche !== undefined) {
+          this.tranchesBeingSold.delete(tranche);
+          const at = this.book.indexOf(tranche);
+          if (at >= 0) this.book.splice(at, 1);
+        }
+      }
+    }
+  }
+}
+
+const scalper = new DipScalper();
+await runBars({
+  onBatch: (state: BarsState, batch: Batch): OrderInput[] => scalper.decide(state, batch),
 });
